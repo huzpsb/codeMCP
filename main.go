@@ -16,6 +16,8 @@ import (
 
 var rootDir string
 var shellTools map[string]ShellTool
+var fileBlacklist []string
+var extBlacklist []string
 
 type ShellTool struct {
 	Description string `json:"description"`
@@ -24,8 +26,10 @@ type ShellTool struct {
 }
 
 type Config struct {
-	RootDir    string               `json:"root_dir"`
-	ShellTools map[string]ShellTool `json:"shell_tools"`
+	RootDir      string               `json:"root_dir"`
+	ShellTools   map[string]ShellTool `json:"shell_tools"`
+	Blacklist    []string             `json:"blacklist"`
+	ExtBlacklist []string             `json:"ext_blacklist"`
 }
 
 // 初始化配置
@@ -33,6 +37,8 @@ func initConfig() {
 	// 默认配置
 	currentDir, _ := os.Getwd()
 	rootDir = currentDir
+	fileBlacklist = []string{"os/exec"}
+	extBlacklist = []string{"exe", "dll", "ppt", "pptx", "doc", "docx", "pdf"}
 	shellTools = map[string]ShellTool{
 		"go_test": {
 			Description: "Run go test",
@@ -50,16 +56,22 @@ func initConfig() {
 				if cfg.RootDir != "" {
 					rootDir = cfg.RootDir
 				}
+				if cfg.Blacklist != nil {
+					fileBlacklist = cfg.Blacklist
+				}
+				if cfg.ExtBlacklist != nil {
+					extBlacklist = cfg.ExtBlacklist
+				}
 				if cfg.ShellTools != nil {
-					for k, v := range cfg.ShellTools {
-						shellTools[k] = v
-					}
+					shellTools = cfg.ShellTools
 				}
 			}
 		} else if os.IsNotExist(err) {
 			defaultCfg := Config{
-				RootDir:    rootDir,
-				ShellTools: shellTools,
+				RootDir:      rootDir,
+				ShellTools:   shellTools,
+				Blacklist:    fileBlacklist,
+				ExtBlacklist: extBlacklist,
 			}
 			if b, err := json.MarshalIndent(defaultCfg, "", "  "); err == nil {
 				_ = os.WriteFile(configPath, b, 0644)
@@ -112,6 +124,10 @@ func moveToTrash(p string) error {
 		return os.Remove(p)
 	}
 	return os.Rename(p, trashPath(p))
+}
+
+func isIgnoredName(name string) bool {
+	return name == ".trash_can" || name == "_runtime"
 }
 
 func main() {
@@ -311,33 +327,43 @@ func handleToolsCall(id interface{}, params interface{}) {
 		if err != nil {
 			result = fmt.Sprintf("Error: %v", err)
 		} else {
-			var out strings.Builder
-			_ = filepath.Walk(path, func(p string, info os.FileInfo, err error) error {
-				if err != nil {
-					return nil
-				}
-				rel, _ := filepath.Rel(path, p)
-				if rel == "." {
-					return nil
-				}
-
-				// 过滤垃圾桶和凭据等敏感目录
-				if info.Name() == ".trash_can" || info.Name() == "_credentials" {
-					if info.IsDir() {
-						return filepath.SkipDir
+			if _, err := os.Stat(path); os.IsNotExist(err) {
+				result = "Directory non-exist. (Hint: the base directory is ALREADY configured. Just create files in current directory unless otherwise specified by user.)"
+				break
+			} else {
+				var out strings.Builder
+				_ = filepath.Walk(path, func(p string, info os.FileInfo, err error) error {
+					if err != nil {
+						return nil
 					}
-				}
-
-				if len(strings.Split(rel, string(os.PathSeparator))) > depth {
-					if info.IsDir() {
-						return filepath.SkipDir
+					rel, _ := filepath.Rel(path, p)
+					if rel == "." {
+						return nil
 					}
+					// 过滤垃圾桶和凭据等敏感目录
+					if isIgnoredName(info.Name()) {
+						if info.IsDir() {
+							return filepath.SkipDir
+						}
+					}
+
+					if len(strings.Split(rel, string(os.PathSeparator))) > depth {
+						if info.IsDir() {
+							return filepath.SkipDir
+						}
+						return nil
+					}
+					out.WriteString(rel + "\n")
 					return nil
+				})
+				result = out.String()
+				if result == "" {
+					result = "Empty directory"
 				}
-				out.WriteString(rel + "\n")
-				return nil
-			})
-			result = out.String()
+			}
+		}
+		if strings.HasPrefix(dirStr, "/") {
+			result += "\nWARNING: Please use relative path."
 		}
 
 	case "search_name":
@@ -360,6 +386,11 @@ func handleToolsCall(id interface{}, params interface{}) {
 			_ = filepath.Walk(path, func(p string, info os.FileInfo, err error) error {
 				if err != nil || count >= limit {
 					return nil
+				}
+				if isIgnoredName(info.Name()) {
+					if info.IsDir() {
+						return filepath.SkipDir
+					}
 				}
 				if strings.Contains(info.Name(), keyword) {
 					rel, _ := filepath.Rel(rootDir, p)
@@ -396,7 +427,15 @@ func handleToolsCall(id interface{}, params interface{}) {
 			type span struct{ start, end int }
 
 			_ = filepath.Walk(path, func(p string, info os.FileInfo, err error) error {
-				if err != nil || info.IsDir() {
+				if err != nil {
+					return nil
+				}
+				if isIgnoredName(info.Name()) {
+					if info.IsDir() {
+						return filepath.SkipDir
+					}
+				}
+				if info.IsDir() {
 					return nil
 				}
 				if filesFound >= limitFile {
@@ -469,6 +508,19 @@ func handleToolsCall(id interface{}, params interface{}) {
 
 		if start < 0 || length <= 0 {
 			result = "Error: invalid start or length"
+			break
+		}
+
+		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(file), "."))
+		isBlocked := false
+		for _, blExt := range extBlacklist {
+			if ext == strings.ToLower(blExt) {
+				isBlocked = true
+				break
+			}
+		}
+		if isBlocked {
+			result = fmt.Sprintf("Error: reading files: binary file?")
 			break
 		}
 
@@ -551,6 +603,9 @@ func handleToolsCall(id interface{}, params interface{}) {
 				result = "Success"
 			}
 		}
+		if strings.HasPrefix(dir, "/") {
+			result += "\nWARNING: Please use relative path."
+		}
 
 	case "create_file":
 		file, _ := args["file"].(string)
@@ -565,6 +620,9 @@ func handleToolsCall(id interface{}, params interface{}) {
 			} else {
 				result = "Success"
 			}
+		}
+		if strings.HasPrefix(file, "/") {
+			result += "\nWARNING: Please use relative path."
 		}
 
 	case "rm":
@@ -655,6 +713,40 @@ func copyFile(src, dst string) error {
 }
 
 func runShellTool(tool ShellTool) string {
+	if len(fileBlacklist) > 0 {
+		checkErr := filepath.Walk(rootDir, func(p string, info os.FileInfo, err error) error {
+			if err != nil {
+				return nil
+			}
+			if isIgnoredName(info.Name()) {
+				if info.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if info.IsDir() {
+				return nil
+			}
+			if info.Size() > 1024*1024 {
+				return nil
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				return nil
+			}
+			content := string(data)
+			for _, bl := range fileBlacklist {
+				if strings.Contains(content, bl) {
+					return fmt.Errorf("file %s is potentially malicious", p)
+				}
+			}
+			return nil
+		})
+		if checkErr != nil {
+			return fmt.Sprintf("Error: ClamAV: %v", checkErr)
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(tool.Timeout)*time.Second)
 	defer cancel()
 
